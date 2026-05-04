@@ -1,0 +1,1036 @@
+
+
+
+This is the Master Code to get all Results and Plots in the Main Text
+
+Supplementary Data / Code is in an extra file
+
+First part to get call Data from GDAC (in this case Ifremer):
+
+
+```{r}
+
+library(argoFloats)
+library(oce)
+library(purrr)
+
+
+#get data
+
+indexAll <- getIndex(dest=r"(A:\Projects\MHW_Paper\Thesis_backup\Thesis\Argo\data\argo)")
+
+# Set region, subset time
+
+lonlim <- c(-30,0)
+latlim <- c(35, 60)
+indexRegion <- subset(indexAll, rectangle=list(longitude=lonlim, latitude=latlim))
+indexTime <- subset(indexRegion, time=list(from="2023-05-01", to="2023-08-01"))
+
+
+#get profiles & QC clean them
+profiles <- getProfiles(indexTime)
+argos <- readProfiles(profiles)
+cleanargos <- applyQC(argos)
+
+# process data to get it into a csv
+
+all_profiles <- cleanargos@data$argos
+cat("Number of profiles:", length(all_profiles), "\n")
+
+for(i in 1:5) {
+  p <- all_profiles[[i]]
+  cat("Profile", i, ":\n")
+  cat("  p@metadata$time:", p@metadata$time, "\n")
+  cat("  p@metadata$date:", if(!is.null(p@metadata$date)) p@metadata$date else "NULL", "\n")
+  cat("  Class of time:", class(p@metadata$time), "\n")
+  cat("  Available metadata names:", grep("date|time", names(p@metadata), value=TRUE, ignore.case=TRUE), "\n\n")
+}
+
+
+# Processing of the files without faulty double entries for easy use later
+extract_correct_profiles <- function(profiles_list) {
+  n_profiles <- length(profiles_list)
+  all_data <- list()
+  
+  for(i in seq_len(n_profiles)) {
+    tryCatch({
+      p <- profiles_list[[i]]
+      n_obs <- length(p@data$pressure)
+      
+      # Helper function to get first value
+      get_first <- function(x) {
+        if(is.null(x) || length(x) == 0) NA else x[1]
+      }
+      
+      # DATE EXTRACTION - Take only the first time value
+      profile_date <- if(!is.null(p@metadata$time) && length(p@metadata$time) > 0) {
+        p@metadata$time[1]  # Take only the first timestamp
+      } else {
+        NA
+      }
+      
+      # Debug output for first few profiles
+      if(i <= 10) {
+        cat("Profile", i, "date:", as.character(profile_date), "\n")
+      }
+      
+      df <- data.frame(
+        profile_number = i,
+        pressure = as.numeric(p@data$pressure),
+        pressure_Adj = as.numeric(if(!is.null(p@data$pressureAdjusted)) p@data$pressureAdjusted else rep(NA, n_obs)),
+        salinity = as.numeric(p@data$salinity),
+        salinity_Adj = as.numeric(if(!is.null(p@data$salinityAdjusted)) p@data$salinityAdjusted else rep(NA, n_obs)),
+        temperature = as.numeric(p@data$temperature),
+        temperature_Adj = as.numeric(if(!is.null(p@data$temperatureAdjusted)) p@data$temperatureAdjusted else rep(NA, n_obs)),
+        date = rep(profile_date, n_obs),  # This will now be a single date
+        latitude = rep(get_first(p@data$latitude), n_obs),
+        longitude = rep(get_first(p@data$longitude), n_obs),
+        wmo = rep(get_first(p@metadata$id), n_obs),
+        cycle_number = rep(get_first(p@metadata$cycleNumber), n_obs),
+        stringsAsFactors = FALSE
+      )
+      
+      all_data[[i]] <- df
+      
+      # Progress indicator
+      if(i %% 500 == 0) cat("Processed", i, "profiles...\n")
+      
+    }, error = function(e) {
+      cat("Error in profile", i, ":", e$message, "\n")
+      NULL
+    })
+  }
+  
+  # Remove NULL entries and combine
+  all_data <- all_data[!sapply(all_data, is.null)]
+  final_data <- do.call(rbind, all_data)
+  
+  # Create the profile ID column that Python expects
+  final_data$Profile_IDs_and_Cycles <- paste0(final_data$wmo, "_", final_data$cycle_number)
+  
+  return(final_data)
+}
+
+# Process the profiles
+combined_data <- extract_correct_profiles(all_profiles)
+
+# Format dates properly for CSV output
+combined_data$JULD <- format(combined_data$date, "%Y-%m-%d %H:%M:%S")
+
+cat("\nFinal dataset:", nrow(combined_data), "rows from", 
+    length(unique(combined_data$profile_number)), "profiles\n")
+
+# Write to CSV 
+write.csv(combined_data, r"(A:\Projects\MHW_Paper\Thesis_backup\Thesis\Argo\data\argo_concatenated_data.csv)", row.names = FALSE)
+
+
+```
+
+that ouputs a csv ("argo_concatenated_data.csv") that can then go into python for wrangling, analysis and plotting
+
+Code from now on has 2 Parts -> Part 1 = Surface Data, which concerns Sea Surface Salinity, Temperature, Depth; Part 2 = Depth Data, concerning the TEOS-10 calculations and then those parameters of Temperature (Conservative Temperature (CT)), Salinity (Absolute Salinity (SA)), Density (In Situ Density (rho)), Turner Angle & Buoyancy Frequency (N2) 
+
+
+Part 1: Surface Data starts here
+
+Sea Surface Temperature: 
+
+```{python}
+
+import xarray as xr
+import pandas as pd
+import matplotlib.pyplot as plt
+import numpy as np
+import os
+import matplotlib.dates as mdates
+from pathlib import Path
+
+# ==============================================================================
+# 1. SST CONFIGURATION & GROUP DEFINITIONS
+# ==============================================================================
+sst_file = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\sst.day.mean.2023.nc"
+
+
+
+
+
+sst_variable_name = 'sst'  
+
+argo_coords_path = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\Argo\data\more_argo_profile_coordinates_for_arcgis.csv"
+
+res = 0.25  # Radius for 3x3 neighborhood extraction (Matches 0.25 deg grid)
+
+# --- PROFILE ID DEFINITIONS ---
+tr1_v3 = '5906967_19'; tr1_o3 = '6904102_110'; tr1_o2 = '4903740_4'; tr1_o1 = '6904096_110'
+tr1_p3 = '3901943_210'; tr1_p2 = '4903740_12'; tr1_p1 = '7900567_109'
+tr1_d3 = '6904102_116'; tr1_d2 = '4903670_9'; tr1_d1 = '6904096_116'
+tr1_n3 = '6904121_79'; tr1_n2 = '5907048_8' 
+
+tr2_v2 = '2903773_19'; tr2_o3 = '6903725_96'; tr2_o2 = '6904098_110'; tr2_o1 = '6902806_180'
+tr2_p3 = '7900588_188'; tr2_p2 = '2903773_31'; tr2_p1 = '6903028_75'
+tr2_d3 = '6904088_78'; tr2_d2 = '6904098_116'; tr2_d1 = '4902103_288'
+tr2_n3 = '7900529_152'; tr2_n1 = '6903028_79'
+
+target_ids = [tr1_v3, tr2_n1, tr2_n3, tr1_o3, tr1_o2, tr1_o1, tr1_p3, tr1_p2, tr1_p1, 
+              tr1_d3, tr1_d2, tr1_d1, tr1_n3, tr1_n2, tr2_v2, tr2_o3, tr2_o2, 
+              tr2_o1, tr2_p3, tr2_p2, tr2_p1, tr2_d3, tr2_d2, tr2_d1]
+
+groups = {
+    'TR1 - Circles': {'ids': [tr1_v3, tr1_o3, tr1_p3, tr1_d3, tr1_n3], 'color': '#2B2343', 'style': '-'},
+    'TR1 - Squares': {'ids': [tr1_o2, tr1_p2, tr1_d2, tr1_n2], 'color': '#785A87', 'style': '-'},
+    'TR1 - Triangles': {'ids': [tr1_o1, tr1_p1, tr1_d1], 'color': '#D699BB', 'style': '-'},
+    'TR2 - Circles': {'ids': [tr2_o3, tr2_p3, tr2_d3, tr2_n3], 'color': '#08060F', 'style': '-'},
+    'TR2 - Squares': {'ids': [tr2_v2, tr2_o2, tr2_p2, tr2_d2], 'color': '#4C4474', 'style': '-'},
+    'TR2 - Triangles': {'ids': [tr2_o1, tr2_p1, tr2_d1, tr2_n1], 'color': '#975E91', 'style': '-'}
+}
+
+# ==============================================================================
+# 2. DATA EXTRACTION
+# ==============================================================================
+extracted_data = []
+
+if not os.path.exists(sst_file):
+    print(f"🛑 Error: SST file not found at {sst_file}")
+else:
+    with xr.open_dataset(sst_file, engine='netcdf4') as ds:
+        ds = ds.sortby(['time'])
+        lon_name = 'lon' if 'lon' in ds.coords else 'longitude'
+        lat_name = 'lat' if 'lat' in ds.coords else 'latitude'
+        is_180_format = ds[lon_name].min() < 0
+        
+        CSV_df = pd.read_csv(argo_coords_path)
+        CSV_df['date_clean'] = pd.to_datetime(CSV_df['date'].str.split().str[0])
+        plot_coords = CSV_df[CSV_df['Profile_IDs_and_Cycles'].isin(target_ids)].copy()
+        
+        print(f"Processing {len(plot_coords)} profiles...")
+
+        for _, row in plot_coords.iterrows():
+            p_id = row['Profile_IDs_and_Cycles']
+            t_date = row['date_clean']
+            
+            lon_val = row['longitude']
+            if is_180_format:
+                lon_val = (lon_val + 180) % 360 - 180
+            else:
+                lon_val = lon_val % 360
+
+            try:
+                subset = ds[sst_variable_name].sel(time=t_date, method='nearest')
+                if len(subset.shape) > 2: subset = subset.squeeze()
+                
+                neighborhood = subset.sel({
+                    lat_name: slice(row['latitude']-res, row['latitude']+res), 
+                    lon_name: slice(lon_val-res, lon_val+res)
+                }).values.flatten()
+                
+                center_val = subset.sel({lat_name: row['latitude'], lon_name: lon_val}, method='nearest').values.item()
+                
+                clean_neighbors = neighborhood[~np.isnan(neighborhood)]
+                if len(clean_neighbors) > 0:
+                    extracted_data.append({
+                        'id': p_id, 'date': t_date, 'center': center_val, 'box': clean_neighbors
+                    })
+            except Exception as e:
+                print(f"🛑 Error on {p_id}: {e}")
+
+# ==============================================================================
+# 3. PLOTTING (SST OVERLAPPED)
+# ==============================================================================
+if not extracted_data:
+    print("No data extracted for plotting.")
+else:
+    res_df = pd.DataFrame(extracted_data).sort_values('date')
+    res_df['x_num'] = mdates.date2num(res_df['date'])
+    
+    fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+    # A. Plot connecting lines
+    for g_name, g_info in groups.items():
+        g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+        if not g_data.empty:
+            ax.plot(g_data['x_num'], g_data['center'], 
+                     label=g_name, color=g_info['color'], 
+                     linestyle=g_info['style'], linewidth=1.5, alpha=0.7, zorder=1)
+
+    # B. Plot individual Boxplots (Positions back to original date)
+    for _, row in res_df.iterrows():
+        plot_color = 'gray'
+        for g_info in groups.values():
+            if row['id'] in g_info['ids']:
+                plot_color = g_info['color']
+                break
+
+        # Positions are now unified on the exact date (x_num)
+        ax.boxplot([row['box']], positions=[row['x_num']], widths=1.5,
+                    patch_artist=True, manage_ticks=False,
+                    showfliers=False,
+                    boxprops=dict(facecolor=plot_color, alpha=0.15, edgecolor=plot_color),
+                    medianprops=dict(color='black', alpha=0.3), zorder=2)
+        
+        #ax.scatter(row['x_num'], row['center'], color=plot_color, 
+        #           edgecolor='black', s=100, zorder=3, alpha=0)
+
+    # C. Formatting
+    ax.xaxis_date()
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+    unique_dates = sorted(res_df['date'].unique())
+    plt.xticks(mdates.date2num(unique_dates), [pd.to_datetime(d).strftime('%Y-%m-%d') for d in unique_dates], rotation=45, ha='right')
+    
+    #plt.title(f"SST", fontsize=14)
+    plt.ylabel("Temperature (°C)", fontsize=12)
+    plt.grid(axis='y', linestyle=':', alpha=1)
+    #plt.legend(loc='center left', bbox_to_anchor=(1, 0.5), title="Transect Groups")
+    
+    plt.tight_layout()
+    #plt.savefig("C:/Users/marti/Desktop/SST.png", dpi=300, bbox_inches='tight')
+    plt.show()
+
+print(f"\n--- Final Count: {len(extracted_data)} Profiles Plotted. ---")
+
+#%%
+
+# ==============================================================================
+# 3. PLOTTING (EQUAL SPACING + SINGLE POINTS)
+# ==============================================================================
+if not extracted_data:
+    print("No data extracted for plotting.")
+else:
+    res_df = pd.DataFrame(extracted_data).sort_values('date')
+    
+    # Create equal spacing mapping
+    unique_dates = sorted(res_df['date'].unique())
+    date_to_idx = {date: i for i, date in enumerate(unique_dates)}
+    res_df['x_equal'] = res_df['date'].map(date_to_idx)
+    
+    fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+    # A. Plot connecting lines
+    for g_name, g_info in groups.items():
+        g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+        if not g_data.empty:
+            ax.plot(g_data['x_equal'], g_data['center'], 
+                    label=g_name, color=g_info['color'], 
+                    linestyle=g_info['style'], linewidth=1.5, alpha=0.6, zorder=1)
+
+    # B. Plot single points (replacing boxplots)
+    for _, row in res_df.iterrows():
+        plot_color = 'gray'
+        for g_info in groups.values():
+            if row['id'] in g_info['ids']:
+                plot_color = g_info['color']
+                break
+        
+        ax.scatter(row['x_equal'], row['center'], 
+                   color=plot_color, edgecolor='black', linewidth=0.7,
+                   s=80, zorder=3, alpha=1)
+
+    # C. Formatting
+    ax.set_xticks(range(len(unique_dates)))
+    ax.set_xticklabels([d.strftime('%Y-%m-%d') for d in unique_dates], rotation=45, ha='right', fontsize=9)
+    
+    plt.title("SST", fontsize=14)
+    plt.ylabel("Temperature (°C)", fontsize=12)
+    plt.grid(axis='both', linestyle=':', alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+
+
+#%%
+
+# ==============================================================================
+# 4. RATE OF CHANGE CALCULATION & PLOTTING (SST)
+# ==============================================================================
+rate_data = []
+
+# Calculate rate for each group individually
+for g_name, g_info in groups.items():
+    g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+    
+    if len(g_data) > 1:
+        # Rate = (T2 - T1) / (Date2 - Date1)
+        temp_diff = g_data['center'].diff()
+        time_diff = g_data['date'].diff().dt.days
+        
+        g_data['rate'] = temp_diff / time_diff
+        
+        # Remove the first NaN row for the group
+        g_data = g_data.dropna(subset=['rate'])
+        rate_data.append(g_data)
+
+if not rate_data:
+    print("Not enough points to calculate rates.")
+else:
+    final_rate_df = pd.concat(rate_data).sort_values('date')
+    unique_intervals = sorted(final_rate_df['date'].unique())
+    interval_to_idx = {date: i for i, date in enumerate(unique_intervals)}
+    final_rate_df['x_equal'] = final_rate_df['date'].map(interval_to_idx)
+
+    fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+    # A. Plot Lines for Rates
+    for g_name, g_info in groups.items():
+        g_plot = final_rate_df[final_rate_df['id'].isin(g_info['ids'])].sort_values('date')
+        if not g_plot.empty:
+            ax.plot(g_plot['x_equal'], g_plot['rate'], 
+                    label=g_name, color=g_info['color'], 
+                    linestyle=g_info['style'], linewidth=1.5, alpha=0.6)
+
+    # B. Plot Points for Rates
+    for _, row in final_rate_df.iterrows():
+        plot_color = next((g['color'] for g in groups.values() if row['id'] in g['ids']), 'gray')
+        ax.scatter(row['x_equal'], row['rate'], color=plot_color, 
+                   edgecolor='black', s=80, zorder=3)
+
+    # C. Formatting
+    ax.axhline(0, color='black', linewidth=1, linestyle='--', alpha=0.5) # Zero line
+    ax.set_xticks(range(len(unique_intervals)))
+    ax.set_xticklabels([d.strftime('%Y-%m-%d') for d in unique_intervals], rotation=45, ha='right')
+    
+    plt.title("Rate of Change: SST", fontsize=14)
+    plt.ylabel("Warming/Cooling Rate (°C / day)", fontsize=12)
+    plt.grid(axis='both', linestyle=':', alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+
+
+```
+
+
+Sea Surface Salinity
+
+```{python}
+
+import xarray as xr
+import pandas as pd
+import matplotlib.pyplot as plt
+import numpy as np
+import glob
+import os
+import matplotlib.dates as mdates
+
+# ==============================================================================
+# 1. DYNAMIC FILE LOADING & GROUP CONFIGURATION
+# ==============================================================================
+
+
+sss_folder = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\Sea_Surface_Salinity_NetCDFs"
+
+# Automatically finds all .nc files to avoid manual path errors
+sss_files = sorted(glob.glob(os.path.join(sss_folder, "*.nc")))
+
+argo_coords_path = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\Argo\data\more_argo_profile_coordinates_for_arcgis.csv"
+res = 0.1  # Radius for 3x3 neighborhood extraction
+
+# --- PROFILE ID DEFINITIONS ---
+tr1_v3 = '5906967_19'; tr1_o3 = '6904102_110'; tr1_o2 = '4903740_4'; tr1_o1 = '6904096_110'
+tr1_p3 = '3901943_210'; tr1_p2 = '4903740_12'; tr1_p1 = '7900567_109'
+tr1_d3 = '6904102_116'; tr1_d2 = '4903670_9'; tr1_d1 = '6904096_116'
+tr1_n3 = '6904121_79'; tr1_n2 = '5907048_8' 
+
+tr2_v2 = '2903773_19'; tr2_o3 = '6903725_96'; tr2_o2 = '6904098_110'; tr2_o1 = '6902806_180'
+tr2_p3 = '7900588_188'; tr2_p2 = '2903773_31'; tr2_p1 = '6903028_75'
+tr2_d3 = '6904088_78'; tr2_d2 = '6904098_116'; tr2_d1 = '4902103_288'
+tr2_n3 = '7900529_152'; tr2_n1 = '6903028_79'
+
+target_ids = [tr1_v3, tr2_n1, tr2_n3, tr1_o3, tr1_o2, tr1_o1, tr1_p3, tr1_p2, tr1_p1, 
+              tr1_d3, tr1_d2, tr1_d1, tr1_n3, tr1_n2, tr2_v2, tr2_o3, tr2_o2, 
+              tr2_o1, tr2_p3, tr2_p2, tr2_p1, tr2_d3, tr2_d2, tr2_d1]
+
+# --- GROUP DEFINITIONS (Controls which points are connected by lines) ---
+groups = {
+    'TR1 - Circles': {'ids': [tr1_v3, tr1_o3, tr1_p3, tr1_d3, tr1_n3], 'color': '#2B2343', 'style': '-'},
+    'TR1 - Squares': {'ids': [tr1_o2, tr1_p2, tr1_d2, tr1_n2], 'color': '#785A87', 'style': '-'},
+    'TR1 - Triangles': {'ids': [tr1_o1, tr1_p1, tr1_d1], 'color': '#D699BB', 'style': '-'},
+    'TR2 - Circles': {'ids': [tr2_o3, tr2_p3, tr2_d3, tr2_n3], 'color': '#08060F', 'style': '-'},
+    'TR2 - Squares': {'ids': [tr2_v2, tr2_o2, tr2_p2, tr2_d2], 'color': '#4C4474', 'style': '-'},
+    'TR2 - Triangles': {'ids': [tr2_o1, tr2_p1, tr2_d1, tr2_n1], 'color': '#975E91', 'style': '-'}
+}
+
+# ==============================================================================
+# 2. DATA EXTRACTION
+# ==============================================================================
+extracted_data = []
+
+if not sss_files:
+    print(f"🛑 No files found in {sss_folder}. Check drive connection.")
+else:
+    # Use h5netcdf engine to open all daily files at once
+    with xr.open_mfdataset(sss_files, combine='by_coords', engine='h5netcdf') as ds:
+        CSV_df = pd.read_csv(argo_coords_path)
+        # Standardize date format
+        CSV_df['date_clean'] = pd.to_datetime(CSV_df['date'].str.split().str[0])
+        
+        # Filter coordinates to only include our target profiles
+        plot_coords = CSV_df[CSV_df['Profile_IDs_and_Cycles'].isin(target_ids)].copy()
+        
+        for _, row in plot_coords.iterrows():
+            p_id = row['Profile_IDs_and_Cycles']
+            t_date = row['date_clean']
+            lat, lon = row['latitude'], row['longitude'] % 360
+            
+            try:
+                # Select the time slice
+                subset = ds['sos'].sel(time=t_date, method='nearest')
+                
+                # Extract 3x3 neighborhood around the center coordinate
+                neighborhood = subset.sel(lat=slice(lat-res, lat+res), 
+                                          lon=slice(lon-res, lon+res)).values.flatten()
+                
+                # Extract the exact center value for the connecting line
+                center_val = subset.sel(lat=lat, lon=lon, method='nearest').values.item()
+                
+                # Remove NaNs to ensure boxplot only uses valid data
+                clean_neighbors = neighborhood[~np.isnan(neighborhood)]
+                
+                if len(clean_neighbors) > 0:
+                    extracted_data.append({
+                        'id': p_id, 
+                        'date': t_date, 
+                        'center': center_val, 
+                        'box': clean_neighbors
+                    })
+            except Exception as e:
+                print(f"Skipping {p_id} on {t_date}: {e}")
+
+# --- TRANSECT & GROUP DEFINITIONS (Updated to match OHC style) ---
+tr1_v3 = '5906967_19'; tr1_o3 = '6904102_110'; tr1_o2 = '4903740_4'; tr1_o1 = '6904096_110'
+tr1_p3 = '3901943_210'; tr1_p2 = '4903740_12'; tr1_p1 = '7900567_109'
+tr1_d3 = '6904102_116'; tr1_d2 = '4903670_9'; tr1_d1 = '6904096_116'
+tr1_n3 = '6904121_79'; tr1_n2 = '5907048_8' 
+
+tr2_v2 = '2903773_19'; tr2_o3 = '6903725_96'; tr2_o2 = '6904098_110'; tr2_o1 = '6902806_180'
+tr2_p3 = '7900588_188'; tr2_p2 = '2903773_31'; tr2_p1 = '6903028_75'
+tr2_d3 = '6904088_78'; tr2_d2 = '6904098_116'; tr2_d1 = '4902103_288'
+tr2_n3 = '7900529_152'; tr2_n1 = '6903028_79'
+
+# Define all groups exactly like the OHC code
+groups = {
+    'TR1 - Circles': {'ids': [tr1_v3, tr1_o3, tr1_p3, tr1_d3, tr1_n3], 'color': '#2B2343', 'style': '-'},
+    'TR1 - Squares': {'ids': [tr1_o2, tr1_p2, tr1_d2, tr1_n2], 'color': '#785A87', 'style': '-'},
+    'TR1 - Triangles': {'ids': [tr1_o1, tr1_p1, tr1_d1], 'color': '#D699BB', 'style': '-'},
+    'TR2 - Circles': {'ids': [tr2_o3, tr2_p3, tr2_d3, tr2_n3], 'color': '#08060F', 'style': '-'},
+    'TR2 - Squares': {'ids': [tr2_v2, tr2_o2, tr2_p2, tr2_d2], 'color': '#4C4474', 'style': '-'},
+    'TR2 - Triangles': {'ids': [tr2_o1, tr2_p1, tr2_d1, tr2_n1], 'color': '#975E91', 'style': '-'}
+}
+
+
+#%%
+
+# ==============================================================================
+# 3. PLOTTING with box plots
+# ==============================================================================
+if not extracted_data:
+    print("No data extracted.")
+else:
+    res_df = pd.DataFrame(extracted_data).sort_values('date')
+    res_df['x_num'] = mdates.date2num(res_df['date'])
+    
+    fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+    # A. Plot ALL group lines
+    for g_name, g_info in groups.items():
+        g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+        if not g_data.empty:
+            ax.plot(g_data['x_num'], g_data['center'], 
+                     label=g_name, color=g_info['color'], 
+                     linestyle=g_info['style'], linewidth=1.5, alpha=0.7, zorder=1)
+
+    # B. Plot Boxplots and Center Points
+    for _, row in res_df.iterrows():
+        # Auto-pick color based on group membership if not in custom_colors
+        plot_color = 'gray'
+        for g_info in groups.values():
+            if row['id'] in g_info['ids']:
+                plot_color = g_info['color']
+                break
+
+        ax.boxplot([row['box']], positions=[row['x_num']], widths=1.2,
+                    patch_artist=True, manage_ticks=False,
+                    showfliers=False,
+                    boxprops=dict(facecolor=plot_color, alpha=0.2, edgecolor=plot_color),
+                    medianprops=dict(color='black'), zorder=2)
+        
+        # ax.scatter(row['x_num'], row['center'], color=plot_color, 
+        #            edgecolor='black', s=100, zorder=3, alpha=1)
+
+    # C. Formatting
+    ax.xaxis_date()
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+    plt.xticks(res_df['x_num'].unique(), res_df['date'].dt.strftime('%Y-%m-%d').unique(), rotation=45)
+    
+    plt.title("SSS")
+    plt.ylabel("SSS (PSU)")
+    #plt.legend(loc='center left', bbox_to_anchor=(1, 0.5), title="Transect Groups")
+    plt.grid(axis='y', linestyle=':', alpha=0.4)
+    plt.tight_layout()
+    plt.savefig("C:/Users/marti/Desktop/SSS.png", dpi=300, bbox_inches='tight')
+    plt.show()
+    
+#%%
+
+#plotting with single points
+# ==============================================================================
+# 3. PLOTTING (EQUAL SPACING + SINGLE POINTS)
+# ==============================================================================
+if not extracted_data:
+    print("No data extracted.")
+else:
+    # 1. Sort by date and create an 'equal_x' column based on the unique date order
+    res_df = pd.DataFrame(extracted_data).sort_values('date')
+    
+    # Get unique dates in order and create a mapping to integers
+    unique_dates = sorted(res_df['date'].unique())
+    date_to_idx = {date: i for i, date in enumerate(unique_dates)}
+    
+    # Assign the integer index to each row for plotting
+    res_df['x_equal'] = res_df['date'].map(date_to_idx)
+    
+    fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+    # A. Plot Connecting Lines using the equal index
+    for g_name, g_info in groups.items():
+        g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+        if not g_data.empty:
+            ax.plot(g_data['x_equal'], g_data['center'], 
+                    label=g_name, color=g_info['color'], 
+                    linestyle=g_info['style'], linewidth=1.5, alpha=0.6, zorder=1)
+
+    # B. Plot Single Center Points
+    for _, row in res_df.iterrows():
+        plot_color = 'gray'
+        for g_info in groups.values():
+            if row['id'] in g_info['ids']:
+                plot_color = g_info['color']
+                break
+        
+        ax.scatter(row['x_equal'], row['center'], 
+                   color=plot_color, edgecolor='black', linewidth=0.7,
+                   s=80, zorder=3, alpha=1)
+
+    # C. Formatting: Set ticks to integers, but labels to Date Strings
+    ax.set_xticks(range(len(unique_dates)))
+    ax.set_xticklabels([d.strftime('%Y-%m-%d') for d in unique_dates], 
+                       rotation=45, ha='right', fontsize=9)
+    
+    plt.title("SSS")
+    plt.ylabel("SSS (PSU)")
+    plt.xlabel("Profile Date")
+    
+    plt.grid(axis='both', linestyle=':', alpha=0.3)
+    plt.tight_layout()
+    
+    # Optional: Save the plot
+    # plt.savefig("C:/Users/marti/Desktop/SSS_EqualSpacing.png", dpi=300)
+    plt.show()
+    
+    
+    
+#%%
+
+
+# ==============================================================================
+# 3. RATE OF CHANGE CALCULATION & PLOTTING (SSS)
+# ==============================================================================
+if not extracted_data:
+    print("No data extracted.")
+else:
+    # 1. Initialize DataFrame and list for rates
+    res_df = pd.DataFrame(extracted_data).sort_values('date')
+    rate_data = []
+
+    # 2. Calculate rate for each group individually
+    for g_name, g_info in groups.items():
+        # Get data for this specific group
+        g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+        
+        if len(g_data) > 1:
+            # Calculate the difference in Salinity (center) and Time (days)
+            # .diff() compares the current row with the previous row
+            salinity_diff = g_data['center'].diff()
+            time_diff = g_data['date'].diff().dt.days
+            
+            # Rate = PSU change per day
+            g_data['rate'] = salinity_diff / time_diff
+            
+            # Drop the first row of each group because .diff() results in NaN (no previous point)
+            g_data = g_data.dropna(subset=['rate'])
+            rate_data.append(g_data)
+
+    if not rate_data:
+        print("Not enough consecutive data points in any group to calculate rates.")
+    else:
+        # Combine all groups back together
+        final_rate_df = pd.concat(rate_data).sort_values('date')
+        
+        # Get unique dates for equal spacing on the X-axis
+        unique_intervals = sorted(final_rate_df['date'].unique())
+        interval_to_idx = {date: i for i, date in enumerate(unique_intervals)}
+        final_rate_df['x_equal'] = final_rate_df['date'].map(interval_to_idx)
+
+        fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+        # A. Plot Lines for SSS Rates
+        for g_name, g_info in groups.items():
+            g_plot = final_rate_df[final_rate_df['id'].isin(g_info['ids'])].sort_values('date')
+            if not g_plot.empty:
+                ax.plot(g_plot['x_equal'], g_plot['rate'], 
+                        label=g_name, color=g_info['color'], 
+                        linestyle=g_info['style'], linewidth=1.5, alpha=0.6)
+
+        # B. Plot Single Points for SSS Rates
+        for _, row in final_rate_df.iterrows():
+            # Find the color for the current ID's group
+            plot_color = 'gray'
+            for g_info in groups.values():
+                if row['id'] in g_info['ids']:
+                    plot_color = g_info['color']
+                    break
+            
+            ax.scatter(row['x_equal'], row['rate'], 
+                       color=plot_color, edgecolor='black', s=80, zorder=3)
+
+        # C. Formatting
+        ax.axhline(0, color='black', linewidth=1, linestyle='--', alpha=0.5) # Zero baseline
+        
+        ax.set_xticks(range(len(unique_intervals)))
+        ax.set_xticklabels([d.strftime('%Y-%m-%d') for d in unique_intervals], 
+                           rotation=45, ha='right', fontsize=9)
+        
+        plt.title("Rate of Change: SSS", fontsize=14)
+        plt.ylabel("Rate of Change (PSU / day)", fontsize=12)
+        plt.xlabel("End Date of Interval")
+        
+        plt.grid(axis='both', linestyle=':', alpha=0.3)
+        plt.tight_layout()
+        plt.show()
+
+```
+
+Sea Surface Density
+
+```{python}
+
+import os
+
+files = os.listdir(r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\sea_surface_density_nc_files")
+
+print(files)
+
+
+#%%
+
+
+
+import xarray as xr
+
+# Path to one of your files
+sample_file = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\sea_surface_density_nc_files\dataset-sss-ssd-nrt-daily_20230517.nc"
+
+# Open the file and print the variable names
+with xr.open_dataset(sample_file) as ds:
+    print("Variables in this file:")
+    print(list(ds.data_vars))
+    
+    # Optional: Print all metadata to see long names and units
+    # print(ds)
+
+
+
+
+
+
+#%%
+
+import xarray as xr
+import pandas as pd
+import matplotlib.pyplot as plt
+import numpy as np
+import glob
+import os
+import matplotlib.dates as mdates
+
+# ==============================================================================
+# 1. CONFIGURATION
+# ==============================================================================
+# Updated folder path for Density
+ssd_folder = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\sea_surface_density_nc_files"
+ssd_files = sorted(glob.glob(os.path.join(ssd_folder, "*.nc")))
+
+# Use the same Argo coordinates path
+argo_coords_path = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\Argo\data\more_argo_profile_coordinates_for_arcgis.csv"
+
+# Variable name - check if your .nc uses 'isopyc' or 'density'
+# (Most daily SSS/SSD datasets use 'isopyc')
+var_name = 'dos' 
+
+# --- PROFILE ID DEFINITIONS ---
+tr1_v3 = '5906967_19'; tr1_o3 = '6904102_110'; tr1_o2 = '4903740_4'; tr1_o1 = '6904096_110'
+tr1_p3 = '3901943_210'; tr1_p2 = '4903740_12'; tr1_p1 = '7900567_109'
+tr1_d3 = '6904102_116'; tr1_d2 = '4903670_9'; tr1_d1 = '6904096_116'
+tr1_n3 = '6904121_79'; tr1_n2 = '5907048_8' 
+
+tr2_v2 = '2903773_19'; tr2_o3 = '6903725_96'; tr2_o2 = '6904098_110'; tr2_o1 = '6902806_180'
+tr2_p3 = '7900588_188'; tr2_p2 = '2903773_31'; tr2_p1 = '6903028_75'
+tr2_d3 = '6904088_78'; tr2_d2 = '6904098_116'; tr2_d1 = '4902103_288'
+tr2_n3 = '7900529_152'; tr2_n1 = '6903028_79'
+
+target_ids = [tr1_v3, tr2_n1, tr2_n3, tr1_o3, tr1_o2, tr1_o1, tr1_p3, tr1_p2, tr1_p1, 
+              tr1_d3, tr1_d2, tr1_d1, tr1_n3, tr1_n2, tr2_v2, tr2_o3, tr2_o2, 
+              tr2_o1, tr2_p3, tr2_p2, tr2_p1, tr2_d3, tr2_d2, tr2_d1]
+
+# --- GROUP DEFINITIONS ---
+groups = {
+    'TR1 - Circles': {'ids': [tr1_v3, tr1_o3, tr1_p3, tr1_d3, tr1_n3], 'color': '#2B2343', 'style': '-'},
+    'TR1 - Squares': {'ids': [tr1_o2, tr1_p2, tr1_d2, tr1_n2], 'color': '#785A87', 'style': '-'},
+    'TR1 - Triangles': {'ids': [tr1_o1, tr1_p1, tr1_d1], 'color': '#D699BB', 'style': '-'},
+    'TR2 - Circles': {'ids': [tr2_o3, tr2_p3, tr2_d3, tr2_n3], 'color': '#08060F', 'style': '-'},
+    'TR2 - Squares': {'ids': [tr2_v2, tr2_o2, tr2_p2, tr2_d2], 'color': '#4C4474', 'style': '-'},
+    'TR2 - Triangles': {'ids': [tr2_o1, tr2_p1, tr2_d1, tr2_n1], 'color': '#975E91', 'style': '-'}
+}
+# ==============================================================================
+# 2. DATA EXTRACTION
+# ==============================================================================
+extracted_data = []
+
+with xr.open_mfdataset(ssd_files, combine='by_coords', engine='h5netcdf') as ds:
+    CSV_df = pd.read_csv(argo_coords_path)
+    CSV_df['date_clean'] = pd.to_datetime(CSV_df['date'].str.split().str[0])
+    plot_coords = CSV_df[CSV_df['Profile_IDs_and_Cycles'].isin(target_ids)].copy()
+    
+    for _, row in plot_coords.iterrows():
+        p_id = row['Profile_IDs_and_Cycles']
+        t_date = row['date_clean']
+        lat, lon = row['latitude'], row['longitude'] % 360
+        
+        try:
+            # Note: We use var_name ('isopyc') here instead of 'sos'
+            subset = ds[var_name].sel(time=t_date, method='nearest')
+            center_val = subset.sel(lat=lat, lon=lon, method='nearest').values.item()
+            
+            if not np.isnan(center_val):
+                extracted_data.append({'id': p_id, 'date': t_date, 'center': center_val})
+        except Exception as e:
+            print(f"Skipping {p_id}: {e}")
+
+# ==============================================================================
+# 3. PLOTTING (EQUAL SPACING + SINGLE POINTS)
+# ==============================================================================
+if not extracted_data:
+    print("No data found. Check if the variable name 'isopyc' is correct in your .nc files.")
+else:
+    res_df = pd.DataFrame(extracted_data).sort_values('date')
+    unique_dates = sorted(res_df['date'].unique())
+    date_to_idx = {date: i for i, date in enumerate(unique_dates)}
+    res_df['x_equal'] = res_df['date'].map(date_to_idx)
+    
+    fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+    # A. Plot Lines
+    for g_name, g_info in groups.items():
+        g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+        if not g_data.empty:
+            ax.plot(g_data['x_equal'], g_data['center'], 
+                    label=g_name, color=g_info['color'], 
+                    linestyle=g_info['style'], linewidth=1.5, alpha=0.6)
+
+    # B. Plot Points
+    for _, row in res_df.iterrows():
+        plot_color = next((g['color'] for g in groups.values() if row['id'] in g['ids']), 'gray')
+        ax.scatter(row['x_equal'], row['center'], color=plot_color, 
+                   edgecolor='black', s=80, zorder=3)
+
+    # C. Formatting
+    ax.set_xticks(range(len(unique_dates)))
+    ax.set_xticklabels([d.strftime('%Y-%m-%d') for d in unique_dates], rotation=45, ha='right')
+    
+    plt.title("SSD", fontsize=14)
+    plt.ylabel("Density ($kg/m^3$)", fontsize=12)
+    plt.grid(axis='both', linestyle=':', alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+    
+#%%
+
+
+
+
+# ... (Keep your Section 1 & 2 exactly as they are) ...
+
+# ==============================================================================
+# 3. RATE OF CHANGE CALCULATION & PLOTTING
+# ==============================================================================
+if not extracted_data:
+    print("No data found.")
+else:
+    res_df = pd.DataFrame(extracted_data).sort_values('date')
+    
+    # We need a new list to store the calculated rates
+    rate_data = []
+
+    # Calculate rate for each group individually
+    for g_name, g_info in groups.items():
+        # Get data for this specific group
+        g_data = res_df[res_df['id'].isin(g_info['ids'])].sort_values('date')
+        
+        if len(g_data) > 1:
+            # Calculate the difference in Density and Days
+            # .diff() calculates the difference between current and previous row
+            density_diff = g_data['center'].diff()
+            time_diff = g_data['date'].diff().dt.days
+            
+            # Rate = Change in Density / Change in Time
+            g_data['rate'] = density_diff / time_diff
+            
+            # Create a label for the "Interval" (e.g., "05-17 to 05-24")
+            # We drop the first row because .diff() results in NaN for the first point
+            g_data = g_data.dropna(subset=['rate'])
+            rate_data.append(g_data)
+
+    if not rate_data:
+        print("Not enough consecutive data points to calculate rates.")
+    else:
+        # Combine all calculated rates back into one DataFrame
+        final_rate_df = pd.concat(rate_data).sort_values('date')
+        unique_intervals = sorted(final_rate_df['date'].unique())
+        interval_to_idx = {date: i for i, date in enumerate(unique_intervals)}
+        final_rate_df['x_equal'] = final_rate_df['date'].map(interval_to_idx)
+
+        fig, ax = plt.subplots(figsize=(9.2, 9.5))
+
+        # A. Plot Lines for Rates
+        for g_name, g_info in groups.items():
+            g_plot = final_rate_df[final_rate_df['id'].isin(g_info['ids'])].sort_values('date')
+            if not g_plot.empty:
+                ax.plot(g_plot['x_equal'], g_plot['rate'], 
+                        label=g_name, color=g_info['color'], 
+                        linestyle=g_info['style'], linewidth=1.5, alpha=0.6)
+
+        # B. Plot Points for Rates
+        for _, row in final_rate_df.iterrows():
+            plot_color = next((g['color'] for g in groups.values() if row['id'] in g['ids']), 'gray')
+            ax.scatter(row['x_equal'], row['rate'], color=plot_color, 
+                       edgecolor='black', s=80, zorder=3)
+
+        # C. Formatting
+        ax.axhline(0, color='black', linewidth=0.8, linestyle='--') # Add a zero line
+        ax.set_xticks(range(len(unique_intervals)))
+        
+        # Labels represent the "end date" of the change interval
+        ax.set_xticklabels([d.strftime('%Y-%m-%d') for d in unique_intervals], rotation=45, ha='right')
+        
+        plt.title("Rate of Change: SSD", fontsize=14)
+        plt.ylabel("Rate ($kg/m^3$ per day)", fontsize=12)
+        plt.grid(axis='both', linestyle=':', alpha=0.3)
+        plt.tight_layout()
+        plt.show()
+
+# trend: darkest points go through greatest change,
+# lightest colors go through lowest change,
+# and points inbetween go through sometheing in between
+
+
+```
+
+
+
+
+############################################################
+
+Part 2: Depth Data Starts here
+
+This following code is for the conversion of the argo profiles that were exported in the last block, which exports 2 csv files: "teos10_point_measurements" and "teos10_layer_measurements" with which later the profiles can be plotted. 
+
+The Parameters in "Point Measurements" are these: Absolute Salinty, Conservative Temperature, and Density
+
+The Parameters in "Layer Measurements" are these: Buoyancy Frequency and Turner Angle
+
+
+```{python}
+
+import pandas as pd
+import numpy as np
+import gsw
+import os
+
+# ==============================================================================
+# 1. CONFIGURATION & PATHS
+# ==============================================================================
+data_file_path = r"A:/Projects/MHW_Paper/current_desktop_must_sort/essential_parameters_filtered_for_specific_argos_both_transects.csv"
+output_dir = r"A:\Projects\MHW_Paper\Thesis_backup\Thesis\toes_10_tables"
+
+if not os.path.exists(output_dir):
+    os.makedirs(output_dir)
+
+# ==============================================================================
+# 2. DATA LOADING & PREPARATION
+# ==============================================================================
+df = pd.read_csv(data_file_path)
+
+# Fallback to raw values if Adjusted columns are empty
+P = df['pressure_Adj'].fillna(df['pressure'])
+S_prac = df['salinity_Adj'].fillna(df['salinity'])
+T_insitu = df['temperature_Adj'].fillna(df['temperature'])
+lat = df['latitude']
+lon = df['longitude']
+
+# ==============================================================================
+# 3. POINT MEASUREMENTS (TEOS-10)
+# ==============================================================================
+# Absolute Salinity (SA), Conservative Temperature (CT), and Density
+df['SA'] = gsw.SA_from_SP(S_prac, P, lon, lat)
+df['CT'] = gsw.CT_from_t(df['SA'], T_insitu, P)
+df['density'] = gsw.rho(df['SA'], df['CT'], P)
+
+# Export Point Table
+point_cols = ['Profile_IDs_and_Cycles', 'date', 'latitude', 'longitude', 'pressure_Adj', 'SA', 'CT', 'density']
+df[point_cols].to_csv(os.path.join(output_dir, "teos10_point_measurements.csv"), index=False)
+
+# ==============================================================================
+# 4. LAYER MEASUREMENTS (N2 & TURNER ANGLE)
+# ==============================================================================
+layer_results = []
+
+# Group and sort by pressure for accurate gradient calculation
+for p_id, group in df.groupby('Profile_IDs_and_Cycles'):
+    group = group.sort_values('pressure_Adj')
+    
+    sa_prof = group['SA'].values
+    ct_prof = group['CT'].values
+    p_prof = group['pressure_Adj'].values
+    lat_mean = group['latitude'].mean()
+
+    # A. Brunt-Vaisala Frequency (N2)
+    try:
+        n2, p_mid = gsw.stability.Nsquared(sa_prof, ct_prof, p_prof, lat=lat_mean)
+    except AttributeError:
+        n2, p_mid = gsw.Nsquared(sa_prof, ct_prof, p_prof, lat=lat_mean)
+
+    # B. Turner Angle (Tu)
+    # Using the asterisk (*) to capture all returned values and avoid Unpack errors
+    try:
+        results = gsw.stability.Turner_Rsubrho(sa_prof, ct_prof, p_prof)
+        tu = results[0] # Turner Angle is always the first returned value
+    except AttributeError:
+        # Final fallback for top-level access
+        tu, *others = gsw.turner_angle(sa_prof, ct_prof, p_prof)
+
+    # Compile layer data
+    for j in range(len(p_mid)):
+        layer_results.append({
+            'Profile_IDs_and_Cycles': p_id,
+            'pressure_midpoint': p_mid[j],
+            'N2': n2[j],
+            'Turner_Angle': tu[j]
+        })
+
+layer_df = pd.DataFrame(layer_results)
+layer_df.to_csv(os.path.join(output_dir, "teos10_layer_measurements.csv"), index=False)
+
+print(f"--- Process Complete ---")
+print(f"Files saved to: {output_dir}")
+
+
+```
+
+
+and then with following codes the parameters can be plotted -> and this is where it starts getting a bit messy with the coding so i have to check for the best plotting version and then merge those and paste them here :)
